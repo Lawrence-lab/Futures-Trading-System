@@ -109,7 +109,7 @@ def test_triple_restart_does_not_exit_on_first_tick(side):
     s.check_exit_signals(23010.0, NOW_TW, current_atr=100.0)
     assert pf.orders == []
     assert not s.break_even_triggered
-    assert s.stop_loss == pytest.approx(23000.0 - side * 200.0)
+    assert s.stop_loss == pytest.approx(23000.0 - side * s.atr_stop_mult * 100.0)
 
 
 @pytest.mark.parametrize("side", [1, -1])

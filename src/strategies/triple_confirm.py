@@ -9,7 +9,9 @@ Triple-Confirm 三重確認策略 (期貨版，多空雙向)
   1. 初始停損：進場價 -/+ atr_stop_mult * ATR
   2. 保本：獲利達 be_threshold 點後，停損至少移到成本
   3. 移動停利：保本後，停損 = 最高(低)價 -/+ trailing_atr_mult * ATR
-  4. 均線出場：連續 ma_exit_bars 根 K 棒收在 20MA 另一側（股票版「跌破月線三日站不回」的期貨對應）
+  4. 均線出場：連續 ma_exit_bars 根 K 棒收在 20MA 另一側（股票版「跌破月線三日站不回」的期貨對應），預設停用
+
+順勢濾網：只在前一完成交易日收盤位於日線 60MA 同側時進場（多在上、空在下）
 
 compute_triple_confirm() 是純函式，回測與實盤共用，確保兩邊訊號一致。
 """
@@ -109,12 +111,19 @@ class TripleConfirmStrategy:
         self.trades = []
         self.atr_period = self.params['atr_len']  # main.py 依此計算逐筆出場用的 60m ATR
 
-        # 風控參數（之後用回測掃參數再調整）
-        self.atr_stop_mult = 2.0       # 初始停損 = 2 x ATR
-        self.be_threshold = 120.0      # 獲利 120 點啟動保本
-        self.trailing_atr_mult = 2.0   # 移動停利 = 2 x ATR
-        self.ma_exit_bars = 3          # 連續 3 根收在 20MA 另一側出場
+        # 風控參數 (方案 B，2026-12 walk-forward 驗證：2023-03~2024-12 樣本內 / 2025-01~2026-12 樣本外)
+        # 停損放寬到 3 x ATR、保本 160 點、移動停利 2.5 x ATR、取消均線出場 (回測中平均每筆 -78 點)
+        self.atr_stop_mult = 3.0       # 初始停損 = 3 x ATR
+        self.be_threshold = 160.0      # 獲利 160 點啟動保本
+        self.trailing_atr_mult = 2.5   # 移動停利 = 2.5 x ATR
+        self.ma_exit_bars = None       # None = 不使用均線出場
         self.allow_short = True
+        # 進場開關：False 時只管理既有部位的出場，不再開新倉 (main.py 依 ENABLE_TRIPLE_CONFIRM 設定)
+        self.allow_entry = True
+        # 日線順勢濾網：前一個已完成交易日收盤 > 日線 60MA 才做多，< 60MA 才做空；None = 不使用
+        # 回測中最大回撤約減半，代價是獲利減少約三成
+        self.trend_ma_len = 60
+        self._trend_warned = False
 
         # 重啟時若已有部位：進場價已從 DB 還原，停損待第一筆報價 / K 棒以當下 ATR 重設
         self.needs_stop_init = self.is_long or self.is_short
@@ -145,6 +154,22 @@ class TripleConfirmStrategy:
         self._notify(f"♻️ [{self.name}] 重啟還原{'多' if side > 0 else '空'}單 | 進場價: {self.entry_price} | "
                      f"目前價格: {current_price} | 停損重設為: {self.stop_loss:.0f}")
 
+    def _daily_trend(self, df_1d):
+        """
+        回傳 +1 (前一完成日收盤在日線 MA 之上)、-1 (之下)，資料不足回傳 None。
+        df_1d 只含已完成的日K，最後一列即前一個完成交易日。資料不足時保守處理：不進場。
+        """
+        n = self.trend_ma_len
+        if df_1d is None or len(df_1d) < n:
+            if not self._trend_warned:
+                self._trend_warned = True
+                have = 0 if df_1d is None else len(df_1d)
+                self._notify(f"⚠️ [{self.name}] 日K 只有 {have} 根，不足 {n} 根計算日線 {n}MA，濾網生效前暫不進場")
+            return None
+        closes = df_1d['close'].astype(float)
+        ma = closes.iloc[-n:].mean()
+        return 1 if closes.iloc[-1] > ma else -1
+
     def _set_position(self, new_pos, price):
         if not (self._live() and self.portfolio and self.contract):
             return True
@@ -174,15 +199,18 @@ class TripleConfirmStrategy:
         if self.needs_stop_init:
             self._init_restored_stop(price, atr)
 
-        # 已有部位：檢查均線出場
+        # 已有部位：檢查均線出場 (ma_exit_bars 為 None 時停用)
         if self.is_long or self.is_short:
-            beyond = price < bar['ma'] if self.is_long else price > bar['ma']
-            self.bars_beyond_ma = self.bars_beyond_ma + 1 if beyond else 0
-            if self.bars_beyond_ma >= self.ma_exit_bars:
-                self._exit(price, now, f"MA Exit ({self.ma_exit_bars} bars beyond 20MA)")
+            if self.ma_exit_bars:
+                beyond = price < bar['ma'] if self.is_long else price > bar['ma']
+                self.bars_beyond_ma = self.bars_beyond_ma + 1 if beyond else 0
+                if self.bars_beyond_ma >= self.ma_exit_bars:
+                    self._exit(price, now, f"MA Exit ({self.ma_exit_bars} bars beyond 20MA)")
             return
 
         # 空手：檢查進場
+        if not self.allow_entry:
+            return
         side = 0
         if bool(bar['long_signal']):
             side = 1
@@ -190,6 +218,12 @@ class TripleConfirmStrategy:
             side = -1
         if side == 0:
             return
+
+        # 日線 60MA 順勢濾網
+        if self.trend_ma_len:
+            trend = self._daily_trend(df_1d)
+            if trend is None or trend != side:
+                return
 
         if not self._set_position(side, price):
             return

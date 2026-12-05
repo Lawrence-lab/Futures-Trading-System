@@ -41,6 +41,9 @@ class GatekeeperBNFB5mStrategy:
         self.trades = []
         self.current_db_trade_id = restored['trade_id']
         
+        # 進場開關：False 時只管理既有部位的出場，不再開新倉 (main.py 依環境變數設定)
+        self.allow_entry = True
+
         # 參數設定
         self.sma_period = 60
         self.bias_threshold = -1.5 # 乖離率 % (多方 < -1.5, 空方 > +1.5)
@@ -95,7 +98,7 @@ class GatekeeperBNFB5mStrategy:
         # ====================
         # 進場邏輯 (Entry)
         # ====================
-        if not self.is_long and not self.is_short:
+        if not self.is_long and not self.is_short and self.allow_entry:
             # 條件 1：單日只能進場一次
             if self.last_entry_date == current_date_str:
                 return
