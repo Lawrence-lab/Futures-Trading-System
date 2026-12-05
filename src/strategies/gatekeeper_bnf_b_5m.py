@@ -4,6 +4,7 @@ from datetime import datetime
 from .indicators import calculate_sma, calculate_bias, calculate_atr
 from src.discord_notify import send_discord_message
 from src.db_logger import log_trade_entry, log_trade_exit
+from .position_restore import load_restored_position, to_naive_tw
 
 class GatekeeperBNFB5mStrategy:
     def __init__(self, name="Gatekeeper_BNF_B_5m", portfolio=None, contract=None):
@@ -16,28 +17,29 @@ class GatekeeperBNFB5mStrategy:
         self.portfolio = portfolio
         self.contract = contract
         
-        # 1. 查詢庫存與還原狀態
-        initial_pos = 0
-        if self.portfolio and self.contract:
-            initial_pos = self.portfolio.get_virtual_position(self.name, self.contract.code)
+        # 1. 查詢庫存與還原狀態 (含進場價 / 進場時間 / trade_id)
+        restored = load_restored_position(self.portfolio, self.name, self.contract.code if self.contract else None)
+        initial_pos = restored['position']
 
         self.is_long = initial_pos > 0
         self.is_short = initial_pos < 0
         self.current_position_size = abs(initial_pos)  # 預期是 1 或是 0
         
         # 狀態紀錄
-        self.entry_price = 0.0
-        self.entry_time = None
-        self.highest_price = 0.0
-        self.lowest_price = 0.0 # 用於作空
+        self.entry_price = restored['entry_price']
+        self.entry_time = restored['entry_time']
+        self.highest_price = self.entry_price
+        self.lowest_price = self.entry_price # 用於作空
         self.stop_loss = 0.0
         self.trailing_active = False
+        # 重啟後有部位時，於第一筆報價重設停損 (見 _init_restored_stop)
+        self.needs_stop_init = self.is_long or self.is_short
         
         # 每日單次進場限制紀錄
         self.last_entry_date = None
         
         self.trades = []
-        self.current_db_trade_id = -1
+        self.current_db_trade_id = restored['trade_id']
         
         # 參數設定
         self.sma_period = 60
@@ -131,7 +133,7 @@ class GatekeeperBNFB5mStrategy:
                         self.is_long = True
                         self.current_position_size = 1 # 固定進場 1 口
                         self.entry_price = current_price
-                        self.entry_time = pd.to_datetime(current_time)
+                        self.entry_time = to_naive_tw(current_time)
                         self.highest_price = current_price
                         
                         # 初始防護停損：-100 點
@@ -181,7 +183,7 @@ class GatekeeperBNFB5mStrategy:
                         self.is_short = True
                         self.current_position_size = 1 # 固定進場 1 口
                         self.entry_price = current_price
-                        self.entry_time = pd.to_datetime(current_time)
+                        self.entry_time = to_naive_tw(current_time)
                         self.lowest_price = current_price
                         
                         # 初始防護停損：+100 點
@@ -207,6 +209,30 @@ class GatekeeperBNFB5mStrategy:
         # 出場邏輯已被移至 check_exit_signals 去做 Tick 級檢測
         # ====================
 
+    def _held_days(self, current_time) -> int:
+        """持倉天數；統一轉成台灣時間 naive 再相減 (實盤 current_time 是 tz-aware，entry_time 來自 K 棒是 naive)"""
+        if self.entry_time is None:
+            return 0
+        return (to_naive_tw(current_time) - to_naive_tw(self.entry_time)).days
+
+    def _init_restored_stop(self, current_price: float):
+        """重啟後第一筆報價：以還原的進場價 (查不到則用目前價格) 重設固定停損。"""
+        self.needs_stop_init = False
+        if self.entry_price <= 0:
+            self.entry_price = current_price
+        if self.entry_time is None:
+            self.entry_time = to_naive_tw(pd.Timestamp.now(tz='Asia/Taipei'))
+        side = 1 if self.is_long else -1
+        self.highest_price = max(self.entry_price, current_price)
+        self.lowest_price = min(self.entry_price, current_price)
+        self.stop_loss = self.entry_price - side * self.fixed_sl_points
+        self.trailing_active = False
+        msg = (f"♻️ [{self.name}] 重啟還原{'多' if side > 0 else '空'}單 | 進場價: {self.entry_price} | "
+               f"目前價格: {current_price} | 停損重設為: {self.stop_loss:.1f}")
+        logging.info(msg)
+        if "Backtest" not in self.name and "Opt" not in self.name:
+            send_discord_message(msg)
+
     def check_exit_signals(self, current_price: float, current_time: datetime, current_sma: float, current_atr: float = 20.0):
         """
         Tick-level Check: 每一筆報價進來時，立即計算停損與停利條件。
@@ -214,6 +240,9 @@ class GatekeeperBNFB5mStrategy:
         """
         if not self.is_long and not self.is_short:
             return
+
+        if self.needs_stop_init:
+            self._init_restored_stop(current_price)
 
         if self.is_long:
             self.highest_price = max(self.highest_price, current_price)
@@ -250,7 +279,7 @@ class GatekeeperBNFB5mStrategy:
                 exit_reason = "Mean Reversion (Touch 60MA)"
                 
             # C. 時間停損：持倉超過 X 個交易日未達標
-            elif (pd.to_datetime(current_time) - self.entry_time).days >= self.time_stop_days:
+            elif self._held_days(current_time) >= self.time_stop_days:
                 exit_reason = f"Time Stop (Max {self.time_stop_days} Days)"
                 
             if exit_reason:
@@ -293,7 +322,7 @@ class GatekeeperBNFB5mStrategy:
                 exit_reason = "Mean Reversion (Touch 60MA)"
                 
             # C. 時間停損：持倉超過 X 個交易日未達標
-            elif (pd.to_datetime(current_time) - self.entry_time).days >= self.time_stop_days:
+            elif self._held_days(current_time) >= self.time_stop_days:
                 exit_reason = f"Time Stop (Max {self.time_stop_days} Days)"
                 
             if exit_reason:

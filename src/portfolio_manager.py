@@ -29,6 +29,30 @@ class PortfolioManager:
         finally:
             conn.close()
 
+    def get_virtual_position_detail(self, strategy_name: str, contract_symbol: str):
+        """取得策略虛擬部位的完整資訊: dict(position, average_cost, updated_at)；查無資料回傳 None"""
+        conn = get_db_connection()
+        if not conn: return None
+        try:
+            with conn.cursor() as cursor:
+                cursor.execute(
+                    "SELECT position, average_cost, updated_at FROM virtual_positions WHERE strategy_name = %s AND contract_symbol = %s;",
+                    (strategy_name, contract_symbol)
+                )
+                row = cursor.fetchone()
+                if not row:
+                    return None
+                return {
+                    'position': int(row[0] or 0),
+                    'average_cost': float(row[1]) if row[1] is not None else 0.0,
+                    'updated_at': row[2],
+                }
+        except Exception as e:
+            logging.error(f"[PortfolioManager] 取得虛擬部位明細失敗: {e}")
+            return None
+        finally:
+            conn.close()
+
     def set_virtual_position(self, strategy_name: str, contract_symbol: str, new_position: int, contract_obj=None, average_cost: float = 0.0) -> bool:
         """
         設定策略的虛擬部位。
