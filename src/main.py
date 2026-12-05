@@ -91,22 +91,28 @@ def is_pre_market(dt: datetime) -> bool:
 
 def main():
     """系統主進入點"""
-    import subprocess
-    import sys
-    import os
-    
-    port = os.environ.get("PORT", "8080")
-    print(f"🚀 [main.py] 啟動 Streamlit 儀表板 (Port: {port})...", flush=True)
+    # Streamlit 儀表板由 start.sh 啟動 (本機開發請另開終端機執行 streamlit run app.py)，
+    # 這裡不再重複啟動，避免兩個 Streamlit 搶同一個 port。
+
+    # 平台停止容器時送 SIGTERM：轉成 KeyboardInterrupt 以走正常的登出流程
+    import signal
+
+    def _on_sigterm(signum, frame):
+        raise KeyboardInterrupt()
+
     try:
-        subprocess.Popen(
-            [sys.executable, "-m", "streamlit", "run", "app.py", 
-             "--server.port", port, 
-             "--server.address", "0.0.0.0", 
-             "--server.headless", "true", 
-             "--server.enableCORS", "false"]
-        )
-    except Exception as e:
-        print(f"⚠️ 無法啟動 Streamlit: {e}", flush=True)
+        signal.signal(signal.SIGTERM, _on_sigterm)
+    except (ValueError, AttributeError):
+        pass  # 非主執行緒或不支援的平台
+
+    # 單一實例鎖：重新部署時新舊容器可能短暫重疊，必須確保只有一個實例在交易
+    instance_lock = None
+    if os.environ.get("DATABASE_URL"):
+        from src.instance_lock import InstanceLock
+        instance_lock = InstanceLock()
+        instance_lock.acquire()
+    else:
+        print("⚠️ 未設定 DATABASE_URL，略過單一實例鎖 (僅限本機測試)。", flush=True)
 
     print("初始化永豐期貨交易系統...")
 
@@ -163,21 +169,41 @@ def main():
             from datetime import timedelta
             import pandas as pd
             
-            print("正在向永豐 API 調閱過去 30 天歷史 K 線以初始化指標...")
-            end_date = datetime.now().strftime("%Y-%m-%d")
-            start_date = (datetime.now() - timedelta(days=30)).strftime("%Y-%m-%d")
-            
-            kbars = trader.api.kbars(contract=target_contract, start=start_date, end=end_date)
-            
-            df_1m = pd.DataFrame({
-                'datetime': pd.to_datetime(kbars.ts),
-                'open': kbars.Open,
-                'high': kbars.High,
-                'low': kbars.Low,
-                'close': kbars.Close,
-                'volume': kbars.Volume
-            })
-            
+            # Triple-Confirm 的日線 60MA 濾網需要 60 根以上日K → 預載 130 個日曆天 (約 85 個交易日)。
+            # Shioaji kbars 單次最多 30 天，需分段抓取。5m/60m 的 KLineMaker 只保留最後 100 根，不受影響。
+            preload_days = 130
+            print(f"正在向永豐 API 調閱過去 {preload_days} 天歷史 K 線以初始化指標 (分段抓取)...")
+            # 用連續月 TMFR1 取歷史：近月合約本身上市時間可能不足 60 個交易日 (例如非季月合約)
+            history_contract = next(
+                (c for c in trader.api.Contracts.Futures.TMF if c.code.endswith("R1")), target_contract
+            )
+            print(f"歷史資料合約: {history_contract.code}")
+            frames = []
+            chunk_start = datetime.now() - timedelta(days=preload_days)
+            while chunk_start.date() <= datetime.now().date():
+                chunk_end = min(chunk_start + timedelta(days=27), datetime.now())
+                try:
+                    kbars = trader.api.kbars(
+                        contract=history_contract,
+                        start=chunk_start.strftime("%Y-%m-%d"),
+                        end=chunk_end.strftime("%Y-%m-%d"),
+                    )
+                    frames.append(pd.DataFrame({
+                        'datetime': pd.to_datetime(kbars.ts),
+                        'open': kbars.Open,
+                        'high': kbars.High,
+                        'low': kbars.Low,
+                        'close': kbars.Close,
+                        'volume': kbars.Volume
+                    }))
+                except Exception as e:
+                    print(f"⚠️ 歷史 K 線分段 {chunk_start:%Y-%m-%d} 抓取失敗: {e}")
+                chunk_start = chunk_end + timedelta(days=1)
+
+            df_1m = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+            if not df_1m.empty:
+                df_1m = df_1m.drop_duplicates('datetime').sort_values('datetime')
+
             if not df_1m.empty:
                 df_1m.set_index('datetime', inplace=True)
                 ohlc_dict = {
@@ -205,22 +231,48 @@ def main():
         # 建立投資組合管理員
         portfolio = PortfolioManager(api=trader.api)
         
-        strategies_60m = [
+        from src.strategies.triple_confirm import TripleConfirmStrategy
+
+        def env_flag(name: str, default: bool) -> bool:
+            value = os.environ.get(name, "").strip().lower()
+            if value in ("true", "1", "yes", "on"):
+                return True
+            if value in ("false", "0", "no", "off"):
+                return False
+            return default
+
+        def gated(strategy, enabled: bool, env_name: str):
+            """
+            依環境變數決定是否允許開新倉。
+            停用時若資料庫仍有該策略部位，保留為「只出場」模式繼續管理停損，避免部位無人看管；
+            沒有部位就完全不載入。
+            """
+            if enabled:
+                print(f"✅ 已啟用 {strategy.name} ({env_name}=false 可停用)")
+                return [strategy]
+            strategy.allow_entry = False
+            if strategy.is_long or strategy.is_short:
+                print(f"⏸️ {strategy.name} 已暫停開新倉，但仍有既有部位，改為只出場模式管理到平倉為止")
+                return [strategy]
+            print(f"⏸️ {strategy.name} 已暫停 ({env_name}=true 可恢復)")
+            return []
+
+        # 預設值依 2026-12 回測結果：門神一號、BNF-B 虧損 → 預設暫停；Triple-Confirm (方案 B) → 預設啟用
+        strategies_60m = gated(
             DualTimeframeStrategy(name="Gatekeeper-MXF-V1", portfolio=portfolio, contract=target_contract),
+            env_flag("ENABLE_MXF", False), "ENABLE_MXF",
+        ) + gated(
+            # 三重確認：MACD 柱翻轉 + 布林開口 + 20MA 方向 + 日線 60MA 順勢濾網
+            TripleConfirmStrategy(name="Triple-Confirm-60M", portfolio=portfolio, contract=target_contract),
+            env_flag("ENABLE_TRIPLE_CONFIRM", True), "ENABLE_TRIPLE_CONFIRM",
+        ) + [
             Notify60maStrategy(name="Notify_60MA_Crossover", portfolio=portfolio, contract=target_contract),
         ]
-        
-        strategies_5m = [
-            GatekeeperBNFB5mStrategy(name="Gatekeeper-BNF-B", portfolio=portfolio, contract=target_contract),
-        ]
 
-        # 三重確認策略（MACD 翻轉 + 布林開口 + 20MA 趨勢），預設關閉；設定環境變數 ENABLE_TRIPLE_CONFIRM=true 才啟用
-        if os.environ.get("ENABLE_TRIPLE_CONFIRM", "").lower() == "true":
-            from src.strategies.triple_confirm import TripleConfirmStrategy
-            strategies_60m.append(
-                TripleConfirmStrategy(name="Triple-Confirm-60M", portfolio=portfolio, contract=target_contract)
-            )
-            print("✅ 已啟用 Triple-Confirm-60M 策略")
+        strategies_5m = gated(
+            GatekeeperBNFB5mStrategy(name="Gatekeeper-BNF-B", portfolio=portfolio, contract=target_contract),
+            env_flag("ENABLE_BNF", False), "ENABLE_BNF",
+        )
         
         strategies = strategies_60m + strategies_5m
 
@@ -557,6 +609,16 @@ def main():
 
                     print(f"[{current_time_str}] 等待行情中... | 1D: {trend_status}")
                 
+                # --- 單一實例鎖健康檢查：持鎖連線斷掉代表鎖已釋放，可能已有其他實例接手 ---
+                if instance_lock is not None and not instance_lock.is_held():
+                    instance_lock.release()
+                    if not instance_lock.try_acquire():
+                        msg = "🚨 [單一實例鎖] 失去資料庫鎖且無法重新取得 (可能已有其他實例在交易)，本實例將結束以避免重複下單。"
+                        print(msg, flush=True)
+                        send_discord_message(msg)
+                        sys.exit(1)
+                    print("🔒 [InstanceLock] 持鎖連線中斷後已重新取得鎖。", flush=True)
+
                 # --- Periodic Reconciliation (每 5 分鐘執行一次對帳) ---
                 current_unix_time = time.time()
                 if current_unix_time - last_reconciliation_time >= 300:
