@@ -64,7 +64,7 @@ def fetch_txf_1m(start: str) -> pd.DataFrame:
     cur = datetime.strptime(start, '%Y-%m-%d')
     end = datetime.now()
     while cur <= end:
-        nxt = min(cur + timedelta(days=60), end)
+        nxt = min(cur + timedelta(days=27), end)  # Shioaji kbars 單次上限 30 天
         try:
             kb = api.kbars(contract=contract, start=cur.strftime('%Y-%m-%d'), end=nxt.strftime('%Y-%m-%d'))
             df = pd.DataFrame({

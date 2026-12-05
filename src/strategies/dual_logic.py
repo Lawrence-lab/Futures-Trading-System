@@ -42,6 +42,9 @@ class DualTimeframeStrategy:
         # 移除高門檻的實體濾網，讓趨勢一出來就進場
         self.body_filter = 0.0
 
+        # 進場開關：False 時只管理既有部位的出場，不再開新倉 (main.py 依環境變數設定)
+        self.allow_entry = True
+
     def check_signals(self, df_60m, df_1d, precalc_bullish_1d=None, precalc_signal_60m=None):
         if df_60m.empty or df_1d.empty: return
         
@@ -77,7 +80,7 @@ class DualTimeframeStrategy:
              current_adx = adx_series.iloc[-1] if (adx_series is not None and not adx_series.empty) else 0.0
         
         # Entry Logic
-        if not self.is_long and not self.is_short:
+        if not self.is_long and not self.is_short and self.allow_entry:
             # Body Filter 已經設為 0，只要大於等於 0 即可 (即收紅K / 收黑K)
             bullish_body = (current_price - current_open) >= self.body_filter
             bearish_body = (current_open - current_price) >= self.body_filter
