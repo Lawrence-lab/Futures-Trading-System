@@ -5,7 +5,8 @@ from src.processors.kline_maker import KLineMaker, Bar
 
 class TestKLineMaker(unittest.TestCase):
     def setUp(self):
-        self.maker = KLineMaker()
+        # 測試內容是 5 分K (10:00~10:04:59 同一根)，原本用預設的 1 分K 導致測試一直失敗
+        self.maker = KLineMaker(timeframe=5)
 
     def test_single_bar_update(self):
         # 模擬同一 5 分鐘內的 tick
@@ -50,6 +51,39 @@ class TestKLineMaker(unittest.TestCase):
         self.assertEqual(self.maker.current_bar.time, datetime(2023, 10, 27, 10, 5, 0))
         self.assertEqual(self.maker.current_bar.open, 102)
         self.assertEqual(self.maker.current_bar.volume, 5)
+
+class TestKLineMakerHigherTimeframes(unittest.TestCase):
+    def _feed(self, maker, times):
+        completed = []
+        for i, t in enumerate(times):
+            if maker.update_with_tick({'datetime': t, 'close': 100 + i, 'volume': 1}):
+                completed.append(t)
+        return completed
+
+    def test_daily_bars_do_not_split_by_hour(self):
+        # 回歸測試：過去 timeframe=1440 走 >=60 分支，每小時就產生一根「日K」
+        maker = KLineMaker(timeframe=1440)
+        day = [datetime(2026, 12, 7, h, 0) for h in (9, 10, 11, 12, 13)] + [datetime(2026, 12, 7, 15, 0), datetime(2026, 12, 7, 23, 0)]
+        self.assertEqual(self._feed(maker, day), [])
+        self.assertEqual(maker.current_bar.time, datetime(2026, 12, 7))
+
+        # 跨過午夜才完成一根日K
+        self.assertEqual(self._feed(maker, [datetime(2026, 12, 8, 0, 1)]), [datetime(2026, 12, 8, 0, 1)])
+        self.assertEqual(len(maker.bars), 1)
+        self.assertEqual(maker.bars[0].time, datetime(2026, 12, 7))
+        self.assertEqual(maker.bars[0].close, 100 + len(day) - 1)
+
+    def test_hourly_bars_unchanged(self):
+        maker = KLineMaker(timeframe=60)
+        done = self._feed(maker, [datetime(2026, 12, 7, 9, 0), datetime(2026, 12, 7, 9, 59), datetime(2026, 12, 7, 10, 0)])
+        self.assertEqual(len(done), 1)
+        self.assertEqual(maker.bars[0].time, datetime(2026, 12, 7, 9, 0))
+
+    def test_multi_hour_bars(self):
+        maker = KLineMaker(timeframe=120)
+        self._feed(maker, [datetime(2026, 12, 7, 9, 30)])
+        self.assertEqual(maker.current_bar.time, datetime(2026, 12, 7, 8, 0))
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -53,10 +53,14 @@ class KLineMaker:
                 ts = datetime.fromisoformat(ts) 
 
             # K 線時間對齊
-            if self.timeframe >= 60:
-                # 簡單處理 60 分鐘 (及以上, 假設是 60 的倍數)
-                # 對應到該小時的開始
-                 bar_time = ts.replace(minute=0, second=0, microsecond=0)
+            if self.timeframe >= 1440:
+                # 日K：以日曆日 00:00 切分，與啟動預載的 resample('1D') 及回測一致
+                # (過去落入下方 >=60 分支，導致「日K」實際上每小時產生一根)
+                bar_time = ts.replace(hour=0, minute=0, second=0, microsecond=0)
+            elif self.timeframe >= 60:
+                # 小時級 (假設是 60 的倍數)：對應到該區間的整點開始
+                hours = self.timeframe // 60
+                bar_time = ts.replace(hour=(ts.hour // hours) * hours, minute=0, second=0, microsecond=0)
             else:
                 # 分鐘等級對齊
                 minute = (ts.minute // self.timeframe) * self.timeframe
