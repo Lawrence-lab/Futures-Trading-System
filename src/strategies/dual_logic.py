@@ -4,6 +4,7 @@ from datetime import datetime
 from .indicators import calculate_supertrend, calculate_ut_bot, calculate_atr, calculate_adx
 from src.discord_notify import send_discord_message
 from src.db_logger import log_trade_entry, log_trade_exit
+from .position_restore import load_restored_position, to_naive_tw
 import shioaji as sj
 
 class DualTimeframeStrategy:
@@ -12,20 +13,21 @@ class DualTimeframeStrategy:
         self.portfolio = portfolio
         self.contract = contract
         
-        # 1. 初始化狀態：向 PortfolioManager 查詢此策略當前的持倉狀態
-        initial_pos = 0
-        if self.portfolio and self.contract:
-            initial_pos = self.portfolio.get_virtual_position(self.name, self.contract.code)
+        # 1. 初始化狀態：向 PortfolioManager 查詢此策略當前的持倉狀態，並還原進場價 / trade_id
+        restored = load_restored_position(self.portfolio, self.name, self.contract.code if self.contract else None)
 
-        self.is_long = initial_pos > 0
-        self.is_short = initial_pos < 0
-        self.entry_price = 0.0
-        self.entry_time = None
-        self.highest_price = 0.0
-        self.lowest_price = float('inf')
+        self.is_long = restored['position'] > 0
+        self.is_short = restored['position'] < 0
+        self.entry_price = restored['entry_price']
+        self.entry_time = restored['entry_time']
+        self.highest_price = self.entry_price
+        self.lowest_price = self.entry_price if self.entry_price > 0 else float('inf')
         self.stop_loss = 0.0
         self.break_even_triggered = False
-        self.current_db_trade_id = -1
+        self.current_db_trade_id = restored['trade_id']
+        # 重啟後有部位時，停損需等拿到 ATR 再重設 (見 _init_restored_stop)
+        self.needs_stop_init = self.is_long or self.is_short
+        self.atr_period = 10  # 與回測 calculate_atr 預設一致，main.py 會依此計算 60m ATR
         
         self.trades = [] # List to store trade history: {entry_time, exit_time, entry_price, exit_price, pnl, reason}
         
@@ -193,6 +195,26 @@ class DualTimeframeStrategy:
 
         # Exit / Risk Management Logic moved to `check_exit_signals`
 
+    def _init_restored_stop(self, current_price: float, current_atr: float):
+        """重啟後第一筆報價：以還原的進場價 (查不到則用目前價格) 與當下 ATR 重設 2*ATR 停損。"""
+        self.needs_stop_init = False
+        if current_atr is None or pd.isna(current_atr) or current_atr <= 0:
+            current_atr = 20.0
+        if self.entry_price <= 0:
+            self.entry_price = current_price
+        if self.entry_time is None:
+            self.entry_time = to_naive_tw(pd.Timestamp.now(tz='Asia/Taipei'))
+        side = 1 if self.is_long else -1
+        self.highest_price = max(self.entry_price, current_price) if self.is_long else 0.0
+        self.lowest_price = min(self.entry_price, current_price) if self.is_short else float('inf')
+        self.stop_loss = self.entry_price - side * 2.0 * current_atr
+        self.break_even_triggered = False
+        msg = (f"♻️ [{self.name}] 重啟還原{'多' if side > 0 else '空'}單 | 進場價: {self.entry_price} | "
+               f"目前價格: {current_price} | 停損重設為: {self.stop_loss:.1f} (2xATR {current_atr:.1f})")
+        logging.info(msg)
+        if "Backtest" not in self.name and "Opt" not in self.name:
+            send_discord_message(msg)
+
     def check_exit_signals(self, current_price: float, current_time: datetime, current_atr: float = 20.0):
         """
         Tick-level Check: 每一筆報價進來時，立即計算停損與停利條件。
@@ -200,6 +222,9 @@ class DualTimeframeStrategy:
         """
         if not self.is_long and not self.is_short:
             return
+
+        if self.needs_stop_init:
+            self._init_restored_stop(current_price, current_atr)
             
         if self.is_long:
             self.highest_price = max(self.highest_price, current_price)

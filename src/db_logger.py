@@ -65,6 +65,38 @@ def log_trade_exit(trade_id: int, exit_price: float, exit_time, pnl_points: floa
     finally:
         conn.close()
 
+def get_open_trade(strategy_name: str):
+    """
+    取得該策略最近一筆尚未平倉 (status='Open') 的交易紀錄，供重啟後還原進場價與 trade_id。
+    回傳 dict(id, side, entry_price, entry_time) 或 None。
+    """
+    conn = get_db_connection()
+    if not conn: return None
+    try:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT id, side, entry_price, entry_time FROM trade_history
+                WHERE strategy_name = %s AND status = 'Open'
+                ORDER BY entry_time DESC NULLS LAST, id DESC LIMIT 1;
+                """,
+                (strategy_name,)
+            )
+            row = cursor.fetchone()
+            if not row:
+                return None
+            return {
+                'id': row[0],
+                'side': row[1],
+                'entry_price': float(row[2]) if row[2] is not None else 0.0,
+                'entry_time': row[3],
+            }
+    except Exception as e:
+        logging.error(f"Failed to fetch open trade from DB: {e}")
+        return None
+    finally:
+        conn.close()
+
 def log_daily_equity(log_date, total_equity: float, available_margin: float):
     """Logs daily equity to the equity_logs table."""
     conn = get_db_connection()

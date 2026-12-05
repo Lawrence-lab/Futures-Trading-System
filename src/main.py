@@ -213,8 +213,35 @@ def main():
         strategies_5m = [
             GatekeeperBNFB5mStrategy(name="Gatekeeper-BNF-B", portfolio=portfolio, contract=target_contract),
         ]
+
+        # 三重確認策略（MACD 翻轉 + 布林開口 + 20MA 趨勢），預設關閉；設定環境變數 ENABLE_TRIPLE_CONFIRM=true 才啟用
+        if os.environ.get("ENABLE_TRIPLE_CONFIRM", "").lower() == "true":
+            from src.strategies.triple_confirm import TripleConfirmStrategy
+            strategies_60m.append(
+                TripleConfirmStrategy(name="Triple-Confirm-60M", portfolio=portfolio, contract=target_contract)
+            )
+            print("✅ 已啟用 Triple-Confirm-60M 策略")
         
         strategies = strategies_60m + strategies_5m
+
+        # 60m ATR 快取：KLineMaker 的 DataFrame 沒有 'atr' 欄位，過去逐筆出場一律用預設 20 點，
+        # 與回測 (真實 ATR) 不一致。改成依各策略的 atr_period 計算，並在每根 60m K 棒完成時清除快取。
+        atr_cache_60m = {}
+
+        def get_60m_atr(period: int) -> float:
+            if period not in atr_cache_60m:
+                value = 20.0
+                try:
+                    from src.strategies.indicators import calculate_atr
+                    df = maker_60m.get_dataframe()
+                    if len(df) > period:
+                        v = calculate_atr(df, period=period).iloc[-1]
+                        if v == v and v > 0:  # 排除 NaN
+                            value = float(v)
+                except Exception as e:
+                    print(f"⚠️ 計算 60m ATR 失敗，改用預設 20: {e}")
+                atr_cache_60m[period] = value
+            return atr_cache_60m[period]
 
         # 定義行情 Callback
         def on_quote(exchange, quote):
@@ -261,13 +288,12 @@ def main():
                 # Check DualTimeframe (60m) Strategies
                 for strategy in strategies_60m:
                     if strategy.is_long or strategy.is_short:
-                        # 嘗試取得最新的 ATR，若無則用預設值 20.0
-                        df_60m = maker_60m.get_dataframe()
-                        current_atr = 20.0
-                        if not df_60m.empty and 'atr' in df_60m.columns:
-                            current_atr = df_60m.iloc[-1]['atr']
-                        
-                        strategy.check_exit_signals(tick_price, now_tw, current_atr)
+                        try:
+                            current_atr = get_60m_atr(getattr(strategy, 'atr_period', 10))
+                            strategy.check_exit_signals(tick_price, now_tw, current_atr)
+                        except Exception as e:
+                            # 單一策略出錯不可阻斷後續 K 線更新
+                            print(f"Error in {strategy.name} tick exit: {e}")
 
                 # Check GatekeeperBNFB (5m) Strategies
                 for strategy in strategies_5m:
@@ -289,7 +315,10 @@ def main():
 
                         # 只有當我們有有效的 SMA 基準點時才執行檢查 (避免一開始沒資料時誤動作)
                         if current_sma > 0:
-                            strategy.check_exit_signals(tick_price, now_tw, current_sma, current_atr)
+                            try:
+                                strategy.check_exit_signals(tick_price, now_tw, current_sma, current_atr)
+                            except Exception as e:
+                                print(f"Error in {strategy.name} tick exit: {e}")
 
             # 更新 K 線
             if 'close' in tick_data and 'volume' in tick_data:
@@ -308,6 +337,7 @@ def main():
                             
                     # 當 60m K 線完成時，進行策略判斷
                     if is_new_60m:
+                        atr_cache_60m.clear()
                         df_60m = maker_60m.get_dataframe()
                         
                         # 呼叫策略檢查訊號
